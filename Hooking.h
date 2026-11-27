@@ -10,6 +10,32 @@
 template <typename CharT, std::size_t N>
 using Signature = SKSE::stl::nttp::string<CharT, N>;
 
+namespace details
+{
+	/// Verifies bytes at the address against the pattern. On mismatch logs expected and actual bytes before failing.
+	template <Signature Pattern>
+	void match_signature_or_fail(std::uintptr_t address)
+	{
+		constexpr auto matcher = REL::make_pattern<Pattern>();
+
+		if (!matcher.match(address)) {
+			static constexpr std::string_view expected{ Pattern.data(), Pattern.size() };
+			constexpr auto                    length = (expected.size() + 1) / 3;  // every byte is written as "XX "
+
+			const auto  code = reinterpret_cast<const std::uint8_t*>(address);
+			std::string actual;
+			for (std::size_t i = 0; i < length; ++i) {
+				actual += std::format("{:02X} ", code[i]);
+			}
+
+			SKSE::log::critical("Expected bytes: {}", expected);
+			SKSE::log::critical("Actual bytes:   {}", actual);
+		}
+
+		matcher.match_or_fail(address);
+	}
+}
+
 /// A set of fixed-size compile-time strings used to declare a hook's byte signature for multiple runtimes, e.g.:
 /// static inline constexpr VariantSignature<"48 8B 05 ?? ?? ?? ??", "4C 8B 05 ?? ?? ?? ??"> signature;
 template <Signature SE, Signature AE = Signature<char, 0>{ "" }, Signature VR = Signature<char, 0>{ "" }>
@@ -20,17 +46,17 @@ struct VariantSignature
 		switch (REL::Module::GetRuntime()) {
 		case REL::Module::Runtime::SE:
 			if constexpr (!SE.empty()) {
-				REL::make_pattern<SE>().match_or_fail(address);
+				details::match_signature_or_fail<SE>(address);
 			}
 			return;
 		case REL::Module::Runtime::AE:
 			if constexpr (!AE.empty()) {
-				REL::make_pattern<AE>().match_or_fail(address);
+				details::match_signature_or_fail<AE>(address);
 			}
 			return;
 		case REL::Module::Runtime::VR:
 			if constexpr (!VR.empty()) {
-				REL::make_pattern<VR>().match_or_fail(address);
+				details::match_signature_or_fail<VR>(address);
 			}
 			return;
 		}
@@ -253,7 +279,7 @@ namespace stl
 			if constexpr (requires { Hook::signature.match_or_fail(address); }) {
 				Hook::signature.match_or_fail(address);
 			} else {
-				REL::make_pattern<Hook::signature>().match_or_fail(address);
+				::details::match_signature_or_fail<Hook::signature>(address);
 			}
 		}
 
