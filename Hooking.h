@@ -248,6 +248,17 @@ concept runtime_hook = requires {
 template <typename Hook>
 concept conditional_hook = versioned_hook<Hook> || runtime_hook<Hook>;
 
+/// Installs a delayed_hook. Only the first call has an effect.
+using hook_installer = void (*)();
+
+/// A hook that decides itself when it gets installed, e.g. because its target is only known once the game creates it.
+/// install_hook creates a single instance of the Hook, which lives until the game exits, and passes it the installer.
+/// Version and runtime constraints are checked before the instance is created, everything else happens when it's installed.
+///
+/// explicit Hook(hook_installer install);
+template <typename Hook>
+concept delayed_hook = std::constructible_from<Hook, hook_installer>;
+
 namespace stl
 {
 	using namespace SKSE::stl;
@@ -399,7 +410,46 @@ namespace stl
 		}
 	}
 
+	namespace details
+	{
+		/// Writes the hook to its target.
+		template <hook Hook>
+		void apply_hook()
+		{
+			if constexpr (call_hook<Hook> && signature_hook<Hook>) {
+				const REL::Relocation<std::uintptr_t> rel{ Hook::relocation, Hook::offset };
+				details::verify_signature<Hook>(rel.address());
+			}
+
+			if constexpr (pre_hook<Hook>) {
+				Hook::pre_hook();
+			}
+
+			if constexpr (call_hook<Hook>) {
+				stl::write_call<Hook>();
+			} else if constexpr (vtable_hook<Hook>) {
+				static_assert(!signature_hook<Hook>, "signature verification is only supported for call_hook.");
+				stl::write_vfunc<Hook>();
+			} else {
+				static_assert(false, "Unsupported hook type. Hook must target either call, lea or vtable");
+			}
+
+			if constexpr (post_hook<Hook>) {
+				Hook::post_hook();
+			}
+		}
+
+		template <hook Hook>
+		void install_once()
+		{
+			static std::once_flag installed;
+			std::call_once(installed, &apply_hook<Hook>);
+		}
+	}
+
 	/// Installs given hook.
+	///
+	/// Note, a delayed_hook is only created here, and gets installed whenever it calls its installer.
 	template <hook Hook>
 	void install_hook()
 	{
@@ -420,26 +470,10 @@ namespace stl
 			}
 		}
 
-		if constexpr (call_hook<Hook> && signature_hook<Hook>) {
-			const REL::Relocation<std::uintptr_t> rel{ Hook::relocation, Hook::offset };
-			details::verify_signature<Hook>(rel.address());
-		}
-
-		if constexpr (pre_hook<Hook>) {
-			Hook::pre_hook();
-		}
-
-		if constexpr (call_hook<Hook>) {
-			stl::write_call<Hook>();
-		} else if constexpr (vtable_hook<Hook>) {
-			static_assert(!signature_hook<Hook>, "signature verification is only supported for call_hook.");
-			stl::write_vfunc<Hook>();
+		if constexpr (delayed_hook<Hook>) {
+			static Hook instance{ &details::install_once<Hook> };
 		} else {
-			static_assert(false, "Unsupported hook type. Hook must target either call, lea or vtable");
-		}
-
-		if constexpr (post_hook<Hook>) {
-			Hook::post_hook();
+			details::apply_hook<Hook>();
 		}
 	}
 }
