@@ -3,8 +3,6 @@
 #include "REL/Pattern.h"
 #include "SKSE/SKSE.h"
 
-#define ByteAt(addr) *reinterpret_cast<std::uint8_t*>(addr)
-
 /// Fixed-size compile-time string used to declare a hook's byte signature, e.g.:
 /// static inline constexpr Signature signature{ "48 8B 05 ?? ?? ?? ?? 48 63 C9" };
 template <typename CharT, std::size_t N>
@@ -34,6 +32,35 @@ namespace details
 
 		matcher.match_or_fail(address);
 	}
+
+	enum Opcode : std::uint16_t
+	{
+		kUnsupported = 0,
+		kCall = 0xE8,
+		kJmp = 0xE9,
+		kIndirectCall = 0xFF15,
+		kIndirectJmp = 0xFF25,
+		kLea = 0x8D  // follows a REX.W prefix, only with a RIP-relative operand
+	};
+
+	inline Opcode read_opcode(std::uintptr_t address)
+	{
+		const auto code = reinterpret_cast<const std::uint8_t*>(address);
+
+		if (code[0] == kCall || code[0] == kJmp) {
+			return static_cast<Opcode>(code[0]);
+		}
+
+		const auto pair = static_cast<std::uint16_t>((code[0] << 8) | code[1]);
+		if (pair == kIndirectCall || pair == kIndirectJmp) {
+			return static_cast<Opcode>(pair);
+		}
+
+		const bool rexW = (code[0] & 0xF8) == 0x48;
+		const bool ripRelative = (code[2] & 0xC7) == 0x05;
+
+		return rexW && code[1] == kLea && ripRelative ? kLea : kUnsupported;
+	}
 }
 
 /// A set of fixed-size compile-time strings used to declare a hook's byte signature for multiple runtimes, e.g.:
@@ -60,6 +87,20 @@ struct VariantSignature
 			}
 			return;
 		}
+	}
+
+	/// Whether there is a pattern to verify on the running game.
+	static bool covers_runtime()
+	{
+		switch (REL::Module::GetRuntime()) {
+		case REL::Module::Runtime::SE:
+			return !SE.empty();
+		case REL::Module::Runtime::AE:
+			return !AE.empty();
+		case REL::Module::Runtime::VR:
+			return !VR.empty();
+		}
+		return false;
 	}
 };
 
@@ -153,12 +194,34 @@ concept proxy_hook = requires {
 	requires hook<typename Hook::Proxy>;
 };
 
-/// Basic Hook that writes a call (write_call<5>) instruction to a thunk.
-/// This also supports writing to lea instructions, which store function addresses.
-template <typename Hook>
-concept call_hook = hook<Hook> && requires {
-	requires std::constructible_from<REL::Relocation<std::uintptr_t>, decltype(Hook::relocation), decltype(Hook::offset)>;
+/// Declares an address in the game's code with a relocation.
+template <typename T>
+concept relocated = requires {
+	requires std::constructible_from<REL::Relocation<std::uintptr_t>, decltype(T::relocation)>;
 };
+
+/// An address that also has an offset into the relocation.
+template <typename T>
+concept offsetted = relocated<T> && requires {
+	requires std::constructible_from<REL::Relocation<std::uintptr_t>, decltype(T::relocation), decltype(T::offset)>;
+};
+
+/// A hook written into the game's code. Without an offset it replaces the function that begins at relocation,
+/// writing write_branch<5> there. Such hook requires a signature and can't declare func.
+template <typename Hook>
+concept relocation_hook = hook<Hook> && relocated<Hook>;
+
+/// A hook that redirects the instruction at relocation + offset. What gets written depends on that instruction:
+///
+/// call (E8)          -> write_call<5>,   func is the original target
+/// jmp (E9)           -> write_branch<5>, func is the original target
+/// call [rip] (FF 15) -> write_call<6>,   func is the pointer's value at installation
+/// jmp [rip] (FF 25)  -> write_branch<6>, func is the pointer's value at installation
+/// lea                -> replaces the loaded address, func is the original one
+///
+/// Any other instruction fails. An offset of 0 is how to redirect the instruction a function begins with.
+template <typename Hook>
+concept offset_hook = relocation_hook<Hook> && offsetted<Hook>;
 
 /// A type that has a vtable to hook into.
 /// vtable_hook can only be used with Targets that have a vtable.
@@ -290,6 +353,29 @@ namespace stl
 			}
 		}
 
+		/// The function that gets written into the game.
+		template <hook Hook>
+		constexpr auto get_thunk()
+		{
+			if constexpr (proxy_hook<Hook>) {
+				return Hook::Proxy::thunk;
+			} else {
+				return Hook::thunk;
+			}
+		}
+
+		template <relocated T>
+		std::uintptr_t resolve_address()
+		{
+			static_assert(!requires { T::offset; } || offsetted<T>, "REL::Relocation doesn't support offset of the given type.");
+
+			if constexpr (offsetted<T>) {
+				return REL::Relocation<std::uintptr_t>{ T::relocation, T::offset }.address();
+			} else {
+				return REL::Relocation<std::uintptr_t>{ T::relocation }.address();
+			}
+		}
+
 		template <signature_hook Hook>
 		void verify_signature(std::uintptr_t address)
 		{
@@ -300,7 +386,20 @@ namespace stl
 			}
 		}
 
-		template <hook Hook>
+		/// Whether the signature actually checks something on the running game.
+		template <typename Hook>
+		bool has_signature()
+		{
+			if constexpr (!signature_hook<Hook>) {
+				return false;
+			} else if constexpr (requires { Hook::signature.covers_runtime(); }) {
+				return Hook::signature.covers_runtime();
+			} else {
+				return true;
+			}
+		}
+
+		template <typename Hook>
 		bool is_hook_enabled()
 		{
 			if constexpr (runtime_hook<Hook>) {
@@ -337,24 +436,76 @@ namespace stl
 
 			return true;
 		}
-	}
 
-	// Right now we only use write_call<5>, so not much to worry about. The info below is just for reference.
-	//
-	// write_branch writes a jump instruction at the target,
-	// write_call writes a call instruction at the target,
-	// <5> allocates 14 bytes to do a absolute jump<SkyrimSE.exe->Tramoline Memory->AmazingPlugin.dll>,
-	// <6> just allocates a 8 bytes(64 - bit value) that holds the address that'll go to<SkyirmSE.exe->[Trampoline Memory] -> AmazingPlugin.dll>
+		/// Replaces the address loaded by a lea instruction, keeping the instruction a lea.
+		template <hook Hook>
+		void write_lea(std::uintptr_t a_src)
+		{
+			constexpr std::size_t leaSize = 7;
 
-	template <hook Hook>
-	void write_call(std::uintptr_t a_src)
-	{
-		auto& trampoline = SKSE::GetTrampoline();
+			const auto opAddress = a_src + 2;
+			const auto op1 = *reinterpret_cast<const std::uint8_t*>(opAddress);  // ModRM byte
+			const auto disp = *reinterpret_cast<const std::int32_t*>(opAddress + 1);
 
-		if constexpr (proxy_hook<Hook>) {
-			details::set_func<Hook>(trampoline.write_call<5>(a_src, Hook::Proxy::thunk));
-		} else {
-			details::set_func<Hook>(trampoline.write_call<5>(a_src, Hook::thunk));
+			// Write CALL on top of LEA, this fills the new displacement:
+			// 8D MM XX XX XX XX -> 8D E8 YY YY YY YY (MM is the operand, XX the old func, YY the new one)
+			SKSE::GetTrampoline().write_call<5>(opAddress, get_thunk<Hook>());
+
+			// Since we overwrote the operand of lea we need to write it back:
+			// 8D E8 YY YY YY YY -> 8D MM YY YY YY YY
+			REL::safe_write(opAddress, op1);
+
+			set_func<Hook>(a_src + leaSize + disp);
+		}
+
+		/// Redirects the instruction at the address to the thunk.
+		template <offset_hook Hook>
+		void write_instruction(std::uintptr_t a_src)
+		{
+			auto& trampoline = SKSE::GetTrampoline();
+
+			switch (::details::read_opcode(a_src)) {
+			case ::details::kCall:
+				set_func<Hook>(trampoline.write_call<5>(a_src, get_thunk<Hook>()));
+				break;
+			case ::details::kJmp:
+				set_func<Hook>(trampoline.write_branch<5>(a_src, get_thunk<Hook>()));
+				break;
+			// For both indirect sites write_call/write_branch return the address of the pointer, not its value.
+			case ::details::kIndirectCall:
+				{
+					const auto pointer = trampoline.write_call<6>(a_src, get_thunk<Hook>());
+					set_func<Hook>(*reinterpret_cast<const std::uintptr_t*>(pointer));
+				}
+				break;
+			case ::details::kIndirectJmp:
+				{
+					const auto pointer = trampoline.write_branch<6>(a_src, get_thunk<Hook>());
+					set_func<Hook>(*reinterpret_cast<const std::uintptr_t*>(pointer));
+				}
+				break;
+			case ::details::kLea:
+				write_lea<Hook>(a_src);
+				break;
+			case ::details::kUnsupported:
+				report_and_fail("Invalid hook location: only call, jmp or lea instructions can be redirected"sv);
+				break;
+			}
+		}
+
+		/// Replaces the function that begins at the address with the thunk.
+		template <relocation_hook Hook>
+		void write_replacement(std::uintptr_t a_src)
+		{
+			static_assert(signature_hook<Hook>, "Replacing a function requires a signature. To redirect an instruction instead, declare offset.");
+			static_assert(!chain_hook<Hook>, "A replaced function can't be called, remove func. To redirect an instruction instead, declare offset.");
+
+			// A VariantSignature may have no pattern for the running game.
+			if (!has_signature<Hook>()) {
+				report_and_fail("Invalid hook: replacing a function requires a signature for the running game"sv);
+			}
+
+			SKSE::GetTrampoline().write_branch<5>(a_src, get_thunk<Hook>());
 		}
 	}
 
@@ -362,11 +513,7 @@ namespace stl
 	void write_vfunc()
 	{
 		REL::Relocation<std::uintptr_t> vtbl{ F::VTABLE[details::get_vtable<Hook>()] };
-		if constexpr (proxy_hook<Hook>) {
-			details::set_func<Hook>(vtbl.write_vfunc(static_cast<std::size_t>(Hook::index), Hook::Proxy::thunk));
-		} else {
-			details::set_func<Hook>(vtbl.write_vfunc(static_cast<std::size_t>(Hook::index), Hook::thunk));
-		}
+		details::set_func<Hook>(vtbl.write_vfunc(static_cast<std::size_t>(Hook::index), details::get_thunk<Hook>()));
 	}
 
 	template <vtable_hook Hook>
@@ -375,75 +522,29 @@ namespace stl
 		write_vfunc<typename Hook::Target, Hook>();
 	}
 
-	template <call_hook Hook>
-	void write_call()
-	{
-		const REL::Relocation<std::uintptr_t> rel{ Hook::relocation, Hook::offset };
-		std::uintptr_t                        sourceAddress = rel.address();
-
-		auto byteAddress = sourceAddress;
-		auto opcode = ByteAt(byteAddress);
-
-		if (opcode == 0xE8) {  // CALL instruction
-			write_call<Hook>(sourceAddress);
-		} else {
-			auto                   leaSize = 7;
-			constexpr std::uint8_t rexw = 0x48;
-			if ((opcode & rexw) != rexw) {  // REX.W Must be present for a valid 64-bit address replacement.
-				stl::report_and_fail("Invalid hook location, lea instruction must use 64-bit register (first byte should be between 0x48 and 04F)"sv);
-			}
-			opcode = ByteAt(++byteAddress);
-
-			if (opcode == 0x8D) {                  // LEA instruction
-				auto op1 = ByteAt(++byteAddress);  // Get first operand byte.
-				auto opAddress = byteAddress;
-				// Store original displacement
-				std::int32_t disp = 0;
-				for (std::uint8_t i = 0; i < 4; ++i) {
-					disp |= ByteAt(++byteAddress) << (i * 8);
-				}
-
-				assert(disp != 0);
-				// write CALL on top of LEA
-				// This will fill new displacement
-				// 8D MM XX XX XX XX -> 8D E8 YY YY YY YY (where MM is the operand #1, XX is the old func, and YY is the new func)
-				write_call<Hook>(opAddress);
-
-				// Restore operand byte
-				// Since we overwrote first operand of lea we need to write it back
-				// 8D E8 YY YY YY YY -> 8D MM YY YY YY YY
-				REL::safe_write(opAddress, op1);
-
-				// Find original function and store it in the hook's func.
-				details::set_func<Hook>(sourceAddress + leaSize + disp);
-			} else {
-				stl::report_and_fail("Invalid hook location, write_thunk can only be used for call or lea instructions"sv);
-			}
-		}
-	}
-
 	namespace details
 	{
 		/// Writes the hook to its target.
 		template <hook Hook>
 		void apply_hook()
 		{
-			if constexpr (call_hook<Hook> && signature_hook<Hook>) {
-				const REL::Relocation<std::uintptr_t> rel{ Hook::relocation, Hook::offset };
-				details::verify_signature<Hook>(rel.address());
+			if constexpr (relocation_hook<Hook> && signature_hook<Hook>) {
+				verify_signature<Hook>(resolve_address<Hook>());
 			}
 
 			if constexpr (pre_hook<Hook>) {
 				Hook::pre_hook();
 			}
 
-			if constexpr (call_hook<Hook>) {
-				stl::write_call<Hook>();
+			if constexpr (offset_hook<Hook>) {
+				write_instruction<Hook>(resolve_address<Hook>());
+			} else if constexpr (relocation_hook<Hook>) {
+				write_replacement<Hook>(resolve_address<Hook>());
 			} else if constexpr (vtable_hook<Hook>) {
-				static_assert(!signature_hook<Hook>, "signature verification is only supported for call_hook.");
+				static_assert(!signature_hook<Hook>, "signature verification is not supported for vtable_hook.");
 				stl::write_vfunc<Hook>();
 			} else {
-				static_assert(false, "Unsupported hook type. Hook must target either call, lea or vtable");
+				static_assert(false, "Unsupported hook type. Hook must declare either relocation, or Target and index");
 			}
 
 			if constexpr (post_hook<Hook>) {
@@ -451,11 +552,26 @@ namespace stl
 			}
 		}
 
-		template <hook Hook>
+		template <hook_installer Apply>
 		void install_once()
 		{
 			static std::once_flag installed;
-			std::call_once(installed, &apply_hook<Hook>);
+			std::call_once(installed, Apply);
+		}
+
+		/// Checks the restrictions, then either applies right away or leaves it to the delayed instance.
+		template <typename T, hook_installer Apply>
+		void install()
+		{
+			if (!is_hook_enabled<T>()) {
+				return;
+			}
+
+			if constexpr (delayed_hook<T>) {
+				static T instance{ &install_once<Apply> };
+			} else {
+				Apply();
+			}
 		}
 	}
 
@@ -476,16 +592,6 @@ namespace stl
 			}
 		}
 
-		if (!details::is_hook_enabled<Hook>()) {
-			return;
-		}
-
-		if constexpr (delayed_hook<Hook>) {
-			static Hook instance{ &details::install_once<Hook> };
-		} else {
-			details::apply_hook<Hook>();
-		}
+		details::install<Hook, &details::apply_hook<Hook>>();
 	}
 }
-
-#undef ByteAt
