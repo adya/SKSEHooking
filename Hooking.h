@@ -242,18 +242,24 @@ concept runtime_hook = requires {
 	} -> std::convertible_to<REL::Module::Runtime>;
 };
 
-/// A hook that only installs when its declared constraints are met by the running game.
-/// Combine any subset of min_version, max_version, exact_versions and runtime; all declared constraints must be satisfied.
-/// install_hook silently skips a hook whose constraints aren't met.
+/// A hook that only installs when its own condition holds, e.g. because it supports a mod that might not be present.
+/// install_hook silently skips a hook whose should_install returns false.
+///
+/// static bool should_install();
 template <typename Hook>
-concept conditional_hook = versioned_hook<Hook> || runtime_hook<Hook>;
+concept conditional_hook = requires {
+	{
+		Hook::should_install()
+	} -> std::convertible_to<bool>;
+};
 
 /// Installs a delayed_hook. Only the first call has an effect.
 using hook_installer = void (*)();
 
 /// A hook that decides itself when it gets installed, e.g. because its target is only known once the game creates it.
 /// install_hook creates a single instance of the Hook, which lives until the game exits, and passes it the installer.
-/// Version and runtime constraints are checked before the instance is created, everything else happens when it's installed.
+/// Version and runtime constraints, as well as should_install, are checked before the instance is created,
+/// everything else happens when it's installed.
 ///
 /// explicit Hook(hook_installer install);
 template <typename Hook>
@@ -294,7 +300,7 @@ namespace stl
 			}
 		}
 
-		template <conditional_hook Hook>
+		template <hook Hook>
 		bool is_hook_enabled()
 		{
 			if constexpr (runtime_hook<Hook>) {
@@ -320,6 +326,12 @@ namespace stl
 					if (std::ranges::find(Hook::exact_versions, version) == std::ranges::end(Hook::exact_versions)) {
 						return false;
 					}
+				}
+			}
+
+			if constexpr (conditional_hook<Hook>) {
+				if (!Hook::should_install()) {
+					return false;
 				}
 			}
 
@@ -464,10 +476,8 @@ namespace stl
 			}
 		}
 
-		if constexpr (conditional_hook<Hook>) {
-			if (!details::is_hook_enabled<Hook>()) {
-				return;
-			}
+		if (!details::is_hook_enabled<Hook>()) {
+			return;
 		}
 
 		if constexpr (delayed_hook<Hook>) {
