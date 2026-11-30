@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Utils.h"
 #include "REL/Pattern.h"
 #include "SKSE/SKSE.h"
 

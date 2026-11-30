@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Utils.h"
 #include "Hooking.h"
 
 /// A patch writes whatever it needs at its address itself, e.g. raw bytes or assembly.
