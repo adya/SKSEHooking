@@ -62,6 +62,15 @@ namespace details
 
 		return rexW && code[1] == kLea && ripRelative ? kLea : kUnsupported;
 	}
+
+	/// Reads what a call or jmp of N bytes leads to.
+	template <std::size_t N>
+	std::uintptr_t read_target(std::uintptr_t address)
+	{
+		static_assert(N == 5 || N == 6, "A call or jmp is 5 or 6 bytes long.");
+
+		return address + N + *reinterpret_cast<const std::int32_t*>(address + N - 4);
+	}
 }
 
 /// A set of fixed-size compile-time strings used to declare a hook's byte signature for multiple runtimes, e.g.:
